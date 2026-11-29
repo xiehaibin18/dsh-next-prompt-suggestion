@@ -42,6 +42,7 @@ test("buildReplayRequest reuses the snapshot route verbatim", () => {
 	assert.deepEqual(request.tools, snapshot.tools)
 	assert.deepEqual(request.toolHistory, snapshot.toolHistory)
 	assert.equal(request.sessionId, "session-1")
+	assert.equal(request.purpose, "p")
 	assert.equal(request.maxTokens, 1234)
 	assert.deepEqual(request.stop, ["END"])
 })
@@ -165,6 +166,7 @@ test("buildRetryRequest reuses the replay shape with a rejection notice", () => 
 	assert.deepEqual(request.tools, snapshot.tools)
 	assert.deepEqual(request.toolHistory, snapshot.toolHistory)
 	assert.equal(request.sessionId, snapshot.sessionId)
+	assert.equal(request.purpose, "p")
 	assert.equal(request.maxTokens, snapshot.maxTokens)
 	assert.deepEqual(request.stop, snapshot.stop)
 	// Same shape as the plain replay: no fabricated assistant turn.
@@ -262,6 +264,57 @@ test("finish failures retain only a bounded structured code", () => {
 		},
 	})
 	assert.equal(unsafe.finishFailureCode, "unknown")
+})
+
+test("buildReplayRequest and buildRetryRequest include detached concluding toolResults before the instruction", () => {
+	const toolResult = {
+		role: "tool",
+		toolCallId: "call-1",
+		source: { kind: "tool", callId: "call-1" },
+		content: [{ type: "text", text: "delivered" }],
+	}
+	const replay = buildReplayRequest({
+		snapshot,
+		assistant,
+		toolResults: [toolResult],
+		instruction: "I",
+		pluginName: "p",
+	})
+	const retry = buildRetryRequest({
+		snapshot,
+		assistant,
+		toolResults: [toolResult],
+		instruction: "I",
+		pluginName: "p",
+	})
+	for (const req of [replay, retry]) {
+		assert.equal(req.messages.length, snapshot.messages.length + 3)
+		assert.deepEqual(req.messages[snapshot.messages.length + 1], toolResult)
+		assert.equal(req.messages.at(-1).role, "user")
+	}
+	replay.messages[snapshot.messages.length + 1].content[0].text = "mutated"
+	assert.equal(toolResult.content[0].text, "delivered")
+})
+
+test("alreadyIncludesSettlement appends only the instruction without duplicating assistant messages", () => {
+	const replay = buildReplayRequest({
+		snapshot,
+		assistant,
+		alreadyIncludesSettlement: true,
+		instruction: "INSTRUCTION",
+		pluginName: "p",
+	})
+	const retry = buildRetryRequest({
+		snapshot,
+		assistant,
+		alreadyIncludesSettlement: true,
+		instruction: "INSTRUCTION",
+		pluginName: "p",
+	})
+	assert.equal(replay.messages.length, snapshot.messages.length + 1)
+	assert.equal(replay.messages.at(-1).content[0].text, "INSTRUCTION")
+	assert.equal(retry.messages.length, snapshot.messages.length + 1)
+	assert.ok(retry.messages.at(-1).content[0].text.includes(TOOL_REJECTION_NOTICE))
 })
 
 test("replay requests detach every captured field and the assistant", () => {

@@ -131,14 +131,39 @@ class FakeElement {
 		this.focusCalls += 1
 		this.ownerDocument.activeElement = this
 	}
+
+	blur() {
+		if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null
+	}
+
+	appendChild(child) {
+		this.append(child)
+		return child
+	}
+
+	select() {
+		this.selected = true
+	}
+
+	setSelectionRange(start, end) {
+		this.selectionRange = [start, end]
+	}
+
+	dispatchEvent(event) {
+		if (typeof this.onDispatchEvent === "function") this.onDispatchEvent(event)
+		return !event.defaultPrevented
+	}
 }
 
-const createComposerDom = ({ current, draft = "", placeholder = true }) => {
+const createComposerDom = ({ current, draft = "", placeholder = true, lang = "zh-CN", allowCopyCommand = true }) => {
 	const listeners = new Map()
 	const execCalls = []
 	const observers = []
+	let lastCreatedTextarea = null
 	const documentRef = {
 		activeElement: null,
+		documentElement: { lang },
+		body: null,
 		addEventListener(name, listener) {
 			const entries = listeners.get(name) ?? []
 			entries.push(listener)
@@ -150,10 +175,13 @@ const createComposerDom = ({ current, draft = "", placeholder = true }) => {
 			if (index >= 0) entries.splice(index, 1)
 		},
 		createElement(tagName) {
-			return new FakeElement(tagName, documentRef)
+			const element = new FakeElement(tagName, documentRef)
+			if (tagName.toLowerCase() === "textarea") lastCreatedTextarea = element
+			return element
 		},
 		execCommand(command, _showUi, text) {
-			execCalls.push({ command, text })
+			execCalls.push({ command, text: command === "copy" ? lastCreatedTextarea?.value : text })
+			if (command === "copy") return allowCopyCommand
 			if (command !== "insertText") return false
 			const composerEditor = cardElement.querySelector('[data-composer-input][contenteditable="true"]')
 			if (composerEditor === null) return false
@@ -164,6 +192,7 @@ const createComposerDom = ({ current, draft = "", placeholder = true }) => {
 			for (const listener of listeners.get(name) ?? []) listener(event)
 		},
 	}
+	documentRef.body = new FakeElement("body", documentRef)
 	class FakeMutationObserver {
 		constructor(callback) {
 			this.callback = callback
@@ -184,6 +213,8 @@ const createComposerDom = ({ current, draft = "", placeholder = true }) => {
 	overlay.setAttribute("data-composer-overlay", "")
 	const wrapper = new FakeElement("div", documentRef)
 	overlay.append(wrapper)
+	const scrollArea = new FakeElement("div", documentRef)
+	scrollArea.setAttribute("data-input-scroll", "")
 	const editor = new FakeElement("div", documentRef)
 	editor.setAttribute("data-composer-input", "")
 	editor.setAttribute("contenteditable", "true")
@@ -194,13 +225,15 @@ const createComposerDom = ({ current, draft = "", placeholder = true }) => {
 	toolbar.setAttribute("data-composer-toolbar", "")
 	const nativePlaceholder = placeholder ? new FakeElement("div", documentRef) : null
 	if (nativePlaceholder !== null) nativePlaceholder.setAttribute("data-composer-placeholder", "")
-	cardElement.append(overlay, editor, ...(nativePlaceholder === null ? [] : [nativePlaceholder]), toolbar)
+	scrollArea.append(editor, ...(nativePlaceholder === null ? [] : [nativePlaceholder]))
+	cardElement.append(overlay, scrollArea, toolbar)
 	documentRef.activeElement = editor
 	const dom = {
 		document: documentRef,
 		MutationObserver: FakeMutationObserver,
 		card: cardElement,
 		overlay,
+		scrollArea,
 		wrapper,
 		editor,
 		paragraph,
@@ -208,6 +241,9 @@ const createComposerDom = ({ current, draft = "", placeholder = true }) => {
 		nativePlaceholder,
 		execCalls,
 		current,
+		get lastCreatedTextarea() {
+			return lastCreatedTextarea
+		},
 		mutations() {
 			for (const observer of observers) {
 				if (!observer.disconnected) observer.callback([], observer)
@@ -332,14 +368,17 @@ const createDynamicReactHarness = (documentRef, mountTarget) => {
 	}
 }
 
-const mountSuggestion = (dom) => {
-	const { registrations } = loadClientBundle({
+const mountSuggestion = (dom, { inputActions, environment = {}, windowOverrides = {} } = {}) => {
+	const { sandbox, registrations } = createClientSandbox({
 		document: dom.document,
 		MutationObserver: dom.MutationObserver,
 		fetch: async () => {
 			throw new Error("fetch is not used by this fixture")
 		},
+		...environment,
 	})
+	Object.assign(sandbox.window, { innerWidth: 390, isSecureContext: true }, windowOverrides)
+	runClientScript(vm.createContext(sandbox))
 	const reactHarness = createReactHarness(dom.current, dom.document, dom.overlay)
 	const exports = registrations[0].factory((specifier) => {
 		if (specifier === "react") return reactHarness.react
@@ -361,8 +400,36 @@ const mountSuggestion = (dom) => {
 			sessionId: "session-1",
 			load: () => new Promise(() => {}),
 		},
+		inputActions,
 	})
 	return component
+}
+
+const makeTouchEvent = (target, touches, changedTouches = touches) => ({
+	target,
+	touches,
+	changedTouches,
+	cancelable: true,
+	defaultPrevented: false,
+	propagationStopped: false,
+	preventDefault() {
+		this.defaultPrevented = true
+	},
+	stopPropagation() {
+		this.propagationStopped = true
+	},
+})
+
+const performSwipe = (dom, { target = dom.paragraph, startX = 120, startY = 500, endX = 200, endY = 504 } = {}) => {
+	const midX = Math.round((startX + endX) / 2)
+	const midY = Math.round((startY + endY) / 2)
+	const start = makeTouchEvent(target, [{ identifier: 1, clientX: startX, clientY: startY }])
+	const move = makeTouchEvent(target, [{ identifier: 1, clientX: midX, clientY: midY }])
+	const end = makeTouchEvent(target, [], [{ identifier: 1, clientX: endX, clientY: endY }])
+	dom.document.dispatch("touchstart", start)
+	dom.document.dispatch("touchmove", move)
+	dom.document.dispatch("touchend", end)
+	return { start, move, end }
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve))
@@ -451,8 +518,8 @@ test("client apply skips registration when the plugin is disabled", () => {
 	assert.equal(injectCalls, 0)
 })
 
-const mountProductionSuggestion = async ({ dom, parkedTimers, server, fetchCalls }) => {
-	const { registrations } = loadClientBundle({
+const mountProductionSuggestion = async ({ dom, parkedTimers, server, fetchCalls, onFetch }) => {
+	const { sandbox, registrations } = createClientSandbox({
 		document: dom.document,
 		MutationObserver: dom.MutationObserver,
 		URLSearchParams,
@@ -460,11 +527,14 @@ const mountProductionSuggestion = async ({ dom, parkedTimers, server, fetchCalls
 			parkedTimers.push(callback)
 			return parkedTimers.length
 		},
-		fetch: async (url) => {
+		fetch: async (url, init) => {
 			fetchCalls.push(String(url))
-			return server.respond(String(url))
+			if (typeof onFetch === "function") return onFetch(String(url), init)
+			return server.respond(String(url), init)
 		},
 	})
+	Object.assign(sandbox.window, { innerWidth: 390, isSecureContext: true })
+	runClientScript(vm.createContext(sandbox))
 	const harness = createDynamicReactHarness(dom.document, dom.overlay)
 	const exports = registrations[0].factory((specifier) => {
 		if (specifier === "react") return harness.react
@@ -732,7 +802,7 @@ test("clearing the draft restores placeholder visibility and Tab acceptance", ()
 	dom.editor.textContent = ""
 	const nativePlaceholder = dom.document.createElement("div")
 	nativePlaceholder.setAttribute("data-composer-placeholder", "")
-	dom.card.insertBefore(nativePlaceholder, dom.toolbar)
+	dom.scrollArea.append(nativePlaceholder)
 	dom.mutations()
 
 	assert.ok(dom.card.querySelector("[data-next-prompt-suggestion-ghost]") !== null)
@@ -740,4 +810,267 @@ test("clearing the draft restores placeholder visibility and Tab acceptance", ()
 	assert.equal(event.defaultPrevented, true)
 	assert.deepEqual(dom.execCalls, [{ command: "insertText", text: "restored suggestion" }])
 	assert.equal(dom.editor.textContent, "restored suggestion")
+})
+
+test("touch swipe right inserts the suggestion via inputActions without focusing the editor", () => {
+	const dom = createComposerDom({ current: { text: "swipe to accept" } })
+	dom.document.activeElement = null
+	const inserted = []
+	const inputActions = {
+		captureInsertion: () => ({ start: 0, end: 0, draftRev: 7 }),
+		insertText: (text, span) => {
+			inserted.push({ text, span })
+			dom.editor.textContent = text
+			return true
+		},
+	}
+	mountSuggestion(dom, { inputActions })
+
+	const { start, move, end } = performSwipe(dom, { startX: 100, startY: 500, endX: 180, endY: 506 })
+	assert.equal(start.defaultPrevented, false)
+	assert.equal(move.defaultPrevented, true)
+	assert.equal(end.defaultPrevented, true)
+	assert.equal(end.propagationStopped, true)
+	assert.deepEqual(inserted, [{ text: "swipe to accept", span: { start: 0, end: 0, draftRev: 7 } }])
+	assert.equal(dom.editor.textContent, "swipe to accept")
+	assert.equal(dom.editor.focusCalls, 0)
+	assert.equal(dom.document.activeElement, null)
+})
+
+test("touch swipe right falls back to a synthetic paste event without focusing when inputActions is absent", () => {
+	const dom = createComposerDom({ current: { text: "paste fallback" } })
+	dom.document.activeElement = null
+	const pasted = []
+	dom.editor.onDispatchEvent = (event) => {
+		if (event.type !== "paste") return
+		pasted.push(event.clipboardData.getData("text/plain"))
+		dom.editor.textContent = event.clipboardData.getData("text/plain")
+		event.preventDefault()
+	}
+	mountSuggestion(dom)
+
+	const { end } = performSwipe(dom, { startX: 100, startY: 500, endX: 170, endY: 502 })
+	assert.equal(end.defaultPrevented, true)
+	assert.deepEqual(pasted, ["paste fallback"])
+	assert.equal(dom.editor.focusCalls, 0)
+	assert.equal(dom.document.activeElement, null)
+})
+
+test("touch swipe left copies the suggestion and briefly replaces the ghost text with copied feedback", async () => {
+	const dom = createComposerDom({ current: { text: "copy me next" }, lang: "zh-CN" })
+	dom.document.activeElement = null
+	const copied = []
+	const parkedTimers = []
+	mountSuggestion(dom, {
+		environment: {
+			navigator: {
+				clipboard: {
+					writeText: async (value) => {
+						copied.push(value)
+					},
+				},
+			},
+			setTimeout: (callback) => {
+				parkedTimers.push(callback)
+				return parkedTimers.length
+			},
+		},
+	})
+	const ghost = () => dom.card.querySelector('[data-next-prompt-suggestion-ghost="true"]')
+	assert.equal(ghost().textContent, "copy me next")
+
+	const { start, end } = performSwipe(dom, { startX: 220, startY: 500, endX: 140, endY: 504 })
+	await settle()
+	assert.equal(start.defaultPrevented, false)
+	assert.equal(end.defaultPrevented, true)
+	assert.deepEqual(copied, ["copy me next"])
+	assert.equal(ghost().textContent, "已复制")
+	assert.equal(dom.editor.focusCalls, 0)
+	assert.equal(dom.document.activeElement, null)
+	assert.equal(parkedTimers.length, 1)
+
+	parkedTimers.shift()()
+	assert.equal(ghost().textContent, "copy me next")
+})
+
+test("touch swipe left falls back to readonly off-screen textarea copy on non-secure LAN HTTP", async () => {
+	const dom = createComposerDom({ current: { text: "lan copy text" }, lang: "en-US" })
+	dom.document.activeElement = null
+	const parkedTimers = []
+	mountSuggestion(dom, {
+		windowOverrides: { isSecureContext: false },
+		environment: {
+			setTimeout: (callback) => {
+				parkedTimers.push(callback)
+				return parkedTimers.length
+			},
+		},
+	})
+	const ghost = () => dom.card.querySelector('[data-next-prompt-suggestion-ghost="true"]')
+
+	const { end } = performSwipe(dom, { startX: 220, startY: 500, endX: 150, endY: 500 })
+	await settle()
+	assert.equal(end.defaultPrevented, true)
+	assert.deepEqual(dom.execCalls, [{ command: "copy", text: "lan copy text" }])
+	assert.equal(dom.lastCreatedTextarea.getAttribute("readonly"), "")
+	assert.equal(dom.lastCreatedTextarea.getAttribute("inputmode"), "none")
+	assert.equal(ghost().textContent, "Copied")
+	assert.equal(dom.editor.focusCalls, 0)
+})
+
+test("touch gestures ignore vertical scroll, short moves, edge swipes, toolbar touches, and leave tap/long-press untouched", async () => {
+	const dom = createComposerDom({ current: { text: "keep safe" } })
+	dom.document.activeElement = null
+	const inserted = []
+	const copied = []
+	const inputActions = {
+		captureInsertion: () => ({ start: 0, end: 0, draftRev: 1 }),
+		insertText: (text) => {
+			inserted.push(text)
+			return true
+		},
+	}
+	mountSuggestion(dom, {
+		inputActions,
+		environment: {
+			navigator: { clipboard: { writeText: async (value) => copied.push(value) } },
+		},
+	})
+
+	// Vertical scroll
+	let result = performSwipe(dom, { startX: 150, startY: 500, endX: 165, endY: 420 })
+	assert.equal(result.end.defaultPrevented, false)
+	// Short horizontal drag (< 48px)
+	result = performSwipe(dom, { startX: 150, startY: 500, endX: 185, endY: 500 })
+	assert.equal(result.end.defaultPrevented, false)
+	// Screen left-edge swipe (reserved for OS back navigation)
+	result = performSwipe(dom, { startX: 10, startY: 500, endX: 120, endY: 500 })
+	assert.equal(result.end.defaultPrevented, false)
+	// Screen right-edge swipe
+	result = performSwipe(dom, { startX: 380, startY: 500, endX: 260, endY: 500 })
+	assert.equal(result.end.defaultPrevented, false)
+	// Swipe starting on toolbar button
+	result = performSwipe(dom, { target: dom.toolbar, startX: 120, startY: 540, endX: 220, endY: 540 })
+	assert.equal(result.end.defaultPrevented, false)
+	// Tap / stationary long-press (leaves native OS focus / paste menu untouched)
+	const tapStart = makeTouchEvent(dom.paragraph, [{ identifier: 2, clientX: 150, clientY: 500 }])
+	const tapEnd = makeTouchEvent(dom.paragraph, [], [{ identifier: 2, clientX: 151, clientY: 500 }])
+	dom.document.dispatch("touchstart", tapStart)
+	dom.document.dispatch("touchend", tapEnd)
+	assert.equal(tapStart.defaultPrevented, false)
+	assert.equal(tapEnd.defaultPrevented, false)
+
+	await settle()
+	assert.deepEqual(inserted, [])
+	assert.deepEqual(copied, [])
+})
+
+test("touch swipe right on an empty eligible session triggers on-demand generation without focusing and shows status in place", async () => {
+	const dom = createComposerDom({ current: null, placeholder: true, lang: "zh-CN" })
+	dom.document.activeElement = null
+	const parkedTimers = []
+	const fetchCalls = []
+	const postCalls = []
+	let resolveHanging = null
+	let state = { suggestion: null, v: 1, tracked: false, canGenerate: true, generating: false }
+	const server = {
+		respond(url, init) {
+			if (init?.method === "POST") {
+				postCalls.push(url)
+				return { ok: true, status: 202, json: async () => ({ status: "started" }) }
+			}
+			const known = new URL(url, "http://localhost").searchParams.get("v")
+			if (known !== null && Number(known) === state.v) {
+				return new Promise((resolve) => {
+					resolveHanging = resolve
+				})
+			}
+			const snapshot = state
+			return { ok: true, status: 200, json: async () => snapshot }
+		},
+		push(next) {
+			state = next
+			const pending = resolveHanging
+			resolveHanging = null
+			pending?.({ ok: true, status: 200, json: async () => state })
+		},
+	}
+	const { harness } = await mountProductionSuggestion({ dom, parkedTimers, server, fetchCalls })
+	const ghost = () => dom.card.querySelector('[data-next-prompt-suggestion-ghost="true"]')
+	await settleAll()
+	assert.equal(ghost(), null)
+
+	// Left swipe when there is no suggestion must do nothing.
+	const left = performSwipe(dom, { startX: 220, startY: 500, endX: 120, endY: 500 })
+	assert.equal(left.end.defaultPrevented, false)
+	assert.equal(postCalls.length, 0)
+
+	// Right swipe triggers POST without focusing the editor and shows generating feedback.
+	const right = performSwipe(dom, { startX: 100, startY: 500, endX: 180, endY: 502 })
+	assert.equal(right.end.defaultPrevented, true)
+	assert.equal(dom.editor.focusCalls, 0)
+	assert.equal(dom.document.activeElement, null)
+	assert.equal(postCalls.length, 1)
+	assert.equal(ghost().textContent, "正在生成建议…")
+
+	// When the host emits the suggestion, the ghost updates to the live suggestion.
+	server.push({
+		suggestion: { text: "run integration tests" },
+		v: 2,
+		tracked: true,
+		canGenerate: false,
+		generating: false,
+	})
+	await settleAll()
+	assert.equal(ghost().textContent, "run integration tests")
+	harness.unmount()
+})
+
+test("touch swipe right manual trigger flashes empty feedback when generation returns no suggestion and ignores ineligible sessions", async () => {
+	const dom = createComposerDom({ current: null, placeholder: true, lang: "zh-CN" })
+	dom.document.activeElement = null
+	const parkedTimers = []
+	const fetchCalls = []
+	let resolveHanging = null
+	let state = { suggestion: null, v: 1, tracked: false, canGenerate: true, generating: false }
+	const server = {
+		respond(url, init) {
+			if (init?.method === "POST") {
+				return { ok: true, status: 202, json: async () => ({ status: "started" }) }
+			}
+			const known = new URL(url, "http://localhost").searchParams.get("v")
+			if (known !== null && Number(known) === state.v) {
+				return new Promise((resolve) => {
+					resolveHanging = resolve
+				})
+			}
+			const snapshot = state
+			return { ok: true, status: 200, json: async () => snapshot }
+		},
+		push(next) {
+			state = next
+			const pending = resolveHanging
+			resolveHanging = null
+			pending?.({ ok: true, status: 200, json: async () => state })
+		},
+	}
+	const { harness } = await mountProductionSuggestion({ dom, parkedTimers, server, fetchCalls })
+	const ghost = () => dom.card.querySelector('[data-next-prompt-suggestion-ghost="true"]')
+	await settleAll()
+
+	performSwipe(dom, { startX: 100, startY: 500, endX: 180, endY: 500 })
+	await settleAll()
+	assert.equal(ghost().textContent, "正在生成建议…")
+
+	// Generation finishes empty -> flashes "暂无建议", then restores native placeholder.
+	server.push({ suggestion: null, v: 2, tracked: true, canGenerate: false, generating: false })
+	await settleAll()
+	assert.equal(ghost().textContent, "暂无建议")
+	parkedTimers.shift()()
+	assert.equal(ghost(), null)
+
+	// Now that canGenerate is false, another right swipe does nothing.
+	const ignored = performSwipe(dom, { startX: 100, startY: 500, endX: 180, endY: 500 })
+	assert.equal(ignored.end.defaultPrevented, false)
+	harness.unmount()
 })
