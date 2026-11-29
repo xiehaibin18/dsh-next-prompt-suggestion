@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -101,6 +101,29 @@ test("persistence enforces byte/field caps, private 0600 permissions, concurrent
 		assert.deepEqual(recoveredFlush, { ok: true })
 		assert.equal(failing.dirty, false)
 		assert.equal(loadPersistedSuggestionsSync(blockedPath).get("s-retry")?.text, "recover me")
+
+		// Legacy 0644 file is tightened to 0600 on startup load.
+		const legacyPath = join(dir, "legacy-mode.json")
+		await writeFile(
+			legacyPath,
+			JSON.stringify({ version: 1, entries: { s1: { text: "old", turn: 1, anchorMessageId: "a1", createdAt: 1 } } }),
+			{ encoding: "utf8", mode: 0o644 },
+		)
+		await chmod(legacyPath, 0o644)
+		assert.equal(loadPersistedSuggestionsSync(legacyPath).get("s1")?.text, "old")
+		assert.equal((await stat(legacyPath)).mode & 0o777, 0o600)
+
+		// Serialized output is pruned to stay within maxFileBytes so restart never drops everything.
+		const tightPath = join(dir, "tight-cap.json")
+		const tight = createSuggestionPersistence({ filePath: tightPath, enabled: true, maxEntries: 10, maxFileBytes: 420 })
+		tight.set("s1", { text: "a".repeat(120), turn: 1, anchorMessageId: "a1", createdAt: 1 })
+		tight.set("s2", { text: "b".repeat(120), turn: 2, anchorMessageId: "a2", createdAt: 2 })
+		tight.set("s3", { text: "c".repeat(120), turn: 3, anchorMessageId: "a3", createdAt: 3 })
+		assert.deepEqual(await tight.flush(), { ok: true })
+		assert.ok((await stat(tightPath)).size <= 420)
+		const reloadedTight = loadPersistedSuggestionsSync(tightPath, 10, { maxFileBytes: 420 })
+		assert.ok(reloadedTight.size >= 1)
+		assert.equal(reloadedTight.get("s3")?.text, "c".repeat(120))
 	} finally {
 		await rm(dir, { recursive: true, force: true })
 	}

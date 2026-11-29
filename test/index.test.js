@@ -1396,3 +1396,99 @@ test("session/created wakes a parked v=0 GET when a restarted session becomes ma
 	assert.equal(parkedAfter.writableEnded, true)
 	assert.equal(parkedAfter.payload.canGenerate, false)
 })
+
+test("polling a persisted suggestion caches freshness by revision, latency-cap clears generating immediately, and tracked live-derived eligibility wakes waiters on turn/start", async () => {
+	const scratch = await mkdtemp(join(tmpdir(), "dsh-nps-polish-"))
+	const previousHome = process.env.DSH_HOME
+	process.env.DSH_HOME = scratch
+	try {
+		// 1. Freshness cache: repeated GETs for a persisted suggestion at the same seq derive once.
+		const target = session("fresh-cache")
+		const first = createHarness({
+			config: { persistState: true },
+			streams: [
+				fixedStream([
+					{ type: "text-delta", index: 0, text: "cached suggestion" },
+					{ type: "finish", reason: { kind: "stop" } },
+				]),
+			],
+		})
+		capture(first, modelRequest(target.id))
+		runCleanHumanTurn(first, target)
+		await settle()
+		await first.dispose()
+
+		let deriveCalls = 0
+		const livePersisted = {
+			...target,
+			seq: 7,
+			snapshotEvents: () => [turnStart(1), humanMessage(1), assistantMessage(1), turnEnd(1)],
+			deriveMessages: () => {
+				deriveCalls += 1
+				return [message("u-1", "user", "hi"), message("assistant-1", "assistant", "done")]
+			},
+		}
+		const second = createHarness({
+			config: { persistState: true },
+			sessions: new Map([[target.id, livePersisted]]),
+		})
+		assert.equal((await queryRoute(second, target.id)).payload.suggestion.text, "cached suggestion")
+		assert.equal((await queryRoute(second, target.id)).payload.suggestion.text, "cached suggestion")
+		assert.equal((await queryRoute(second, target.id)).payload.suggestion.text, "cached suggestion")
+		assert.equal(deriveCalls, 1)
+		await second.dispose()
+
+		// 2. Latency-cap cancellation clears generating immediately even if upstream stream ignores abort.
+		const hungStream = () => ({
+			async *[Symbol.asyncIterator]() {
+				await new Promise(() => {})
+			},
+		})
+		const liveHung = {
+			id: "hung-cap",
+			header: { version: 4, id: "hung-cap", isSeeded: false },
+			seq: 4,
+			snapshotEvents: () => [turnStart(1), humanMessage(1), assistantMessage(1, "done"), turnEnd(1)],
+			requestHeader: () => ({ config: { provider: "p", model: "m" } }),
+			deriveMessages: () => [message("u-1", "user", "hi"), message("assistant-1", "assistant", "done")],
+		}
+		const capHarness = createHarness({
+			config: { latencyCapMs: 25 },
+			sessions: new Map([[liveHung.id, liveHung]]),
+			streams: [hungStream],
+		})
+		assert.equal((await triggerRoute(capHarness, liveHung.id)).statusCode, 202)
+		const running = await queryRoute(capHarness, liveHung.id)
+		assert.equal(running.payload.generating, true)
+		const capWaiter = await queryRoute(capHarness, liveHung.id, running.payload.v)
+		assert.equal(capWaiter.writableEnded, false)
+		await waitFor(() => capWaiter.writableEnded === true, 1000)
+		assert.equal(capWaiter.payload.generating, false)
+		await capHarness.dispose()
+
+		// 3. Tracked session deriving canGenerate from live history wakes parked waiter on turn/start.
+		const liveTracked = {
+			id: "tracked-live-eligible",
+			header: { version: 4, id: "tracked-live-eligible", isSeeded: false },
+			seq: 4,
+			snapshotEvents: () => [turnStart(1), humanMessage(1), assistantMessage(1, "done"), turnEnd(1)],
+			requestHeader: () => ({ config: { provider: "p", model: "m" } }),
+			deriveMessages: () => [message("u-1", "user", "hi"), message("assistant-1", "assistant", "done")],
+		}
+		const trackedHarness = createHarness({ sessions: new Map([[liveTracked.id, liveTracked]]) })
+		capture(trackedHarness, modelRequest(liveTracked.id))
+		const initial = await queryRoute(trackedHarness, liveTracked.id)
+		assert.equal(initial.payload.tracked, true)
+		assert.equal(initial.payload.canGenerate, true)
+		const parked = await queryRoute(trackedHarness, liveTracked.id, initial.payload.v)
+		assert.equal(parked.writableEnded, false)
+		trackedHarness.emit("session/event", liveTracked, turnStart(2))
+		assert.equal(parked.writableEnded, true)
+		assert.equal(parked.payload.canGenerate, false)
+		await trackedHarness.dispose()
+	} finally {
+		if (previousHome === undefined) delete process.env.DSH_HOME
+		else process.env.DSH_HOME = previousHome
+		await rm(scratch, { recursive: true, force: true })
+	}
+})
