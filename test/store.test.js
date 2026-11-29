@@ -1,7 +1,11 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { SuggestionTracker } from "../lib/store.js"
+import {
+	SuggestionTracker,
+	inspectSessionForReplay,
+	isPersistedSuggestionFresh,
+} from "../lib/store.js"
 
 const textBlock = (text) => ({ type: "text", text })
 const toolCallBlock = (name) => ({ type: "tool-call", id: `call-${name}`, name, arguments: "{}" })
@@ -110,7 +114,7 @@ test("a completed human turn with a clean final assistant generates", () => {
 	assert.equal(action.snapshot.model, "deepseek-v4-flash")
 })
 
-test("a final assistant with tool calls does not generate", () => {
+test("a final assistant with unpaired tool calls does not generate", () => {
 	const tracker = new SuggestionTracker()
 	tracker.captureRequest(request("s1"))
 	tracker.onSessionEvent(turnStart(1))
@@ -119,13 +123,179 @@ test("a final assistant with tool calls does not generate", () => {
 	assert.equal(tracker.onSessionEvent(turnEnd(1)).type, "none")
 })
 
-test("an aborted turn does not generate", () => {
+test("a completed turn ending in a concluding tool call with paired tool/result generates", () => {
 	const tracker = new SuggestionTracker()
 	tracker.captureRequest(request("s1"))
 	tracker.onSessionEvent(turnStart(1))
 	tracker.onSessionEvent(humanMessage(1))
-	tracker.onSessionEvent(assistantMessage(1, 1, [textBlock("partial")]))
-	assert.equal(tracker.onSessionEvent(turnEnd(1, "aborted")).type, "none")
+	tracker.onSessionEvent(assistantMessage(1, 1, [toolCallBlock("run_code")]))
+	tracker.onSessionEvent({
+		type: "tool/result",
+		data: {
+			turn: 1,
+			step: 1,
+			message: {
+				role: "tool",
+				toolCallId: "call-run_code",
+				source: { kind: "tool", callId: "call-run_code" },
+				content: [textBlock('{"delivered":"markdown"}')],
+			},
+		},
+	})
+	const action = tracker.onSessionEvent(turnEnd(1))
+	assert.equal(action.type, "generate")
+	assert.equal(action.assistant.id, "a-1-1")
+	assert.equal(action.toolResults.length, 1)
+	assert.equal(action.toolResults[0].toolCallId, "call-run_code")
+
+	// Aborted/error turns with tool calls stay rejected even when tool results arrived.
+	const abortedTool = new SuggestionTracker()
+	abortedTool.captureRequest(request("s1"))
+	abortedTool.onSessionEvent(turnStart(2))
+	abortedTool.onSessionEvent(humanMessage(2))
+	abortedTool.onSessionEvent(assistantMessage(2, 1, [toolCallBlock("run_code")]))
+	abortedTool.onSessionEvent({
+		type: "tool/result",
+		data: {
+			turn: 2,
+			step: 1,
+			message: {
+				role: "tool",
+				toolCallId: "call-run_code",
+				source: { kind: "tool", callId: "call-run_code" },
+				content: [textBlock("aborted")],
+			},
+		},
+	})
+	assert.deepEqual(
+		abortedTool.onSessionEvent({
+			type: "turn/end",
+			data: { turn: 2, reason: { kind: "aborted", reason: { kind: "user" } } },
+		}),
+		{ type: "none", reason: "final_assistant_has_tool_calls" },
+	)
+})
+
+test("a user retry message counts as human origin", () => {
+	const tracker = new SuggestionTracker()
+	tracker.captureRequest(request("s1"))
+	tracker.onSessionEvent(turnStart(1))
+	tracker.onSessionEvent({
+		type: "user/message",
+		data: { id: "retry-1", role: "user", content: [textBlock("retry")], source: { kind: "retry" } },
+	})
+	tracker.onSessionEvent(assistantMessage(1, 1, [textBlock("recovered")]))
+	const action = tracker.onSessionEvent(turnEnd(1))
+	assert.equal(action.type, "generate")
+})
+
+test("user-aborted turns with a clean final assistant generate; other aborts and tool-call endings do not", () => {
+	const userAborted = new SuggestionTracker()
+	userAborted.captureRequest(request("s1"))
+	userAborted.onSessionEvent(turnStart(1))
+	userAborted.onSessionEvent(humanMessage(1))
+	userAborted.onSessionEvent(assistantMessage(1, 1, [textBlock("partial answer")]))
+	const action = userAborted.onSessionEvent({
+		type: "turn/end",
+		data: { turn: 1, reason: { kind: "aborted", reason: { kind: "user" } } },
+	})
+	assert.equal(action.type, "generate")
+	assert.equal(action.assistant.id, "a-1-1")
+
+	for (const reason of [
+		{ kind: "aborted" },
+		{ kind: "aborted", reason: { kind: "disposed" } },
+		{ kind: "aborted", reason: { kind: "parent" } },
+	]) {
+		const tracker = new SuggestionTracker()
+		tracker.captureRequest(request("s1"))
+		tracker.onSessionEvent(turnStart(1))
+		tracker.onSessionEvent(humanMessage(1))
+		tracker.onSessionEvent(assistantMessage(1, 1, [textBlock("partial")]))
+		assert.deepEqual(tracker.onSessionEvent({ type: "turn/end", data: { turn: 1, reason } }), {
+			type: "none",
+			reason: "turn_aborted_non_user",
+		})
+	}
+
+	const toolAborted = new SuggestionTracker()
+	toolAborted.captureRequest(request("s1"))
+	toolAborted.onSessionEvent(turnStart(1))
+	toolAborted.onSessionEvent(humanMessage(1))
+	toolAborted.onSessionEvent(assistantMessage(1, 1, [toolCallBlock("shell")]))
+	assert.deepEqual(
+		toolAborted.onSessionEvent({
+			type: "turn/end",
+			data: { turn: 1, reason: { kind: "aborted", reason: { kind: "user" } } },
+		}),
+		{ type: "none", reason: "final_assistant_has_tool_calls" },
+	)
+
+	const emptyAborted = new SuggestionTracker()
+	emptyAborted.captureRequest(request("s1"))
+	emptyAborted.onSessionEvent(turnStart(1))
+	emptyAborted.onSessionEvent(humanMessage(1))
+	assert.deepEqual(
+		emptyAborted.onSessionEvent({
+			type: "turn/end",
+			data: { turn: 1, reason: { kind: "aborted", reason: { kind: "user" } } },
+		}),
+		{ type: "none", reason: "no_assistant_settlement" },
+	)
+})
+
+test("non-blocked error turns with a clean assistant generate; quota, rate-limit, auth, and context errors are skipped", () => {
+	const transient = new SuggestionTracker()
+	transient.captureRequest(request("s1"))
+	transient.onSessionEvent(turnStart(1))
+	transient.onSessionEvent(humanMessage(1))
+	transient.onSessionEvent(assistantMessage(1, 1, [textBlock("step 1 done")]))
+	const action = transient.onSessionEvent({
+		type: "turn/end",
+		data: {
+			turn: 1,
+			reason: { kind: "error", error: { code: "UPSTREAM_TIMEOUT", message: "timed out" } },
+		},
+	})
+	assert.equal(action.type, "generate")
+	assert.equal(action.assistant.id, "a-1-1")
+
+	for (const error of [
+		{ code: "QUOTA", message: "credits exhausted" },
+		{ code: "ACCOUNT_QUOTA", message: "account quota exhausted" },
+		{ code: "RATE_LIMIT", message: "too many requests" },
+		{ code: "AUTH", message: "unauthorized" },
+		{ code: "CONTEXT_WINDOW_EXCEEDED", message: "too long" },
+		{ code: "NO_ADAPTER", message: "missing route" },
+		{ code: "INVALID_MODEL_CONTEXT", message: "invalid" },
+		{ code: "CUSTOM_ERROR", status: 402, message: "payment required" },
+		{ code: "CUSTOM_ERROR", status: 429, message: "throttled" },
+		{ code: "CUSTOM_ERROR", status: 401, message: "bad token" },
+		{ code: "CUSTOM_ERROR", status: 403, message: "forbidden" },
+	]) {
+		const tracker = new SuggestionTracker()
+		tracker.captureRequest(request("s1"))
+		tracker.onSessionEvent(turnStart(1))
+		tracker.onSessionEvent(humanMessage(1))
+		tracker.onSessionEvent(assistantMessage(1, 1, [textBlock("partial")]))
+		assert.deepEqual(
+			tracker.onSessionEvent({ type: "turn/end", data: { turn: 1, reason: { kind: "error", error } } }),
+			{ type: "none", reason: "turn_error_blocked" },
+		)
+	}
+
+	const toolError = new SuggestionTracker()
+	toolError.captureRequest(request("s1"))
+	toolError.onSessionEvent(turnStart(1))
+	toolError.onSessionEvent(humanMessage(1))
+	toolError.onSessionEvent(assistantMessage(1, 1, [toolCallBlock("shell")]))
+	assert.deepEqual(
+		toolError.onSessionEvent({
+			type: "turn/end",
+			data: { turn: 1, reason: { kind: "error", error: { code: "UNKNOWN", message: "tool crashed" } } },
+		}),
+		{ type: "none", reason: "final_assistant_has_tool_calls" },
+	)
 })
 
 test("plugin-injected context alone does not make a turn human", () => {
@@ -233,6 +403,7 @@ test("a generate action records the context version it started against", () => {
 		data: assistantMessage(1, 1, [textBlock("done")]).data,
 	})
 	tracker.onSessionEvent(turnStart(2))
+	tracker.captureRequest(request("s1"))
 	tracker.onSessionEvent(humanMessage(2))
 	tracker.onSessionEvent(assistantMessage(2, 1, [textBlock("done again")]))
 	const action = tracker.onSessionEvent(turnEnd(2))
@@ -251,4 +422,263 @@ test("setSuggestion notifies on change and stays quiet on identical text", () =>
 	assert.deepEqual(versions, [1])
 	tracker.setSuggestion({ text: "ship it", turn: 1, anchorMessageId: "a-1-1", createdAt: 3 })
 	assert.deepEqual(versions, [1, 2])
+})
+
+test("inspectSessionForReplay reconstructs eligible idle sessions and rejects errored, running, compacted, or subagent sessions", () => {
+	const makeLiveSession = ({ events, header = {}, requestHeader, derivedMessages }) => ({
+		id: "live-1",
+		header: { version: 4, id: "live-1", isSeeded: false, ...header },
+		snapshotEvents: () => events,
+		requestHeader: () =>
+			requestHeader ?? {
+				config: { provider: "deepseek-account", model: "deepseek-flash", reasoningEffort: "high" },
+				tools: [{ type: "function", name: "run_code", parameters: { type: "object" } }],
+			},
+		toolHistory: () => ({ tools: [], updates: [] }),
+		deriveMessages: () =>
+			derivedMessages ?? [
+				{ id: "u-1", role: "user", content: [textBlock("fix bug")], source: { kind: "user" } },
+				{ id: "a-1-1", role: "assistant", content: [textBlock("fixed")], source: { kind: "model" } },
+			],
+	})
+
+	const clean = makeLiveSession({
+		events: [turnStart(1), humanMessage(1), assistantMessage(1, 1, [textBlock("fixed")]), turnEnd(1)],
+	})
+	const inspected = inspectSessionForReplay(clean, "live-1")
+	assert.equal(inspected.eligible, true)
+	assert.equal(inspected.action.turn, 1)
+	assert.equal(inspected.action.alreadyIncludesSettlement, true)
+	assert.equal(inspected.action.assistant.id, "a-1-1")
+	assert.equal(inspected.action.snapshot.model, "deepseek-flash")
+
+	// Errored last turn is rejected for manual on-demand generation.
+	const errored = makeLiveSession({
+		events: [
+			turnStart(1),
+			humanMessage(1),
+			assistantMessage(1, 1, [textBlock("partial")]),
+			{ type: "turn/end", data: { turn: 1, reason: { kind: "error", error: { code: "RATE_LIMIT" } } } },
+		],
+	})
+	assert.deepEqual(inspectSessionForReplay(errored, "live-1"), {
+		eligible: false,
+		reason: "last_turn_errored",
+	})
+
+	// Running (open) turn is rejected.
+	const running = makeLiveSession({
+		events: [turnStart(1), humanMessage(1)],
+	})
+	assert.deepEqual(inspectSessionForReplay(running, "live-1"), {
+		eligible: false,
+		reason: "turn_in_progress",
+	})
+
+	// Subagent session is rejected.
+	const subagent = makeLiveSession({
+		header: { origin: "subagent", delegationDepth: 1 },
+		events: [turnStart(1), humanMessage(1), assistantMessage(1, 1, [textBlock("done")]), turnEnd(1)],
+	})
+	assert.deepEqual(inspectSessionForReplay(subagent, "live-1"), {
+		eligible: false,
+		reason: "subagent",
+	})
+
+	// Completed PMR / concluding tool-call turn with paired tool/result is eligible.
+	const pmr = makeLiveSession({
+		events: [
+			turnStart(1),
+			humanMessage(1),
+			assistantMessage(1, 1, [toolCallBlock("run_code")]),
+			{
+				type: "tool/result",
+				data: {
+					turn: 1,
+					step: 1,
+					message: {
+						role: "tool",
+						toolCallId: "call-run_code",
+						source: { kind: "tool", callId: "call-run_code" },
+						content: [textBlock('{"delivered":"markdown"}')],
+					},
+				},
+			},
+			turnEnd(1),
+		],
+		derivedMessages: [
+			{ id: "u-1", role: "user", content: [textBlock("render")], source: { kind: "user" } },
+			{ id: "a-1-1", role: "assistant", content: [toolCallBlock("run_code")], source: { kind: "model" } },
+			{
+				id: "t-1-1",
+				role: "tool",
+				toolCallId: "call-run_code",
+				source: { kind: "tool", callId: "call-run_code" },
+				content: [textBlock('{"delivered":"markdown"}')],
+			},
+		],
+	})
+	assert.equal(inspectSessionForReplay(pmr, "live-1").eligible, true)
+})
+
+test("isPersistedSuggestionFresh verifies persisted entries against loaded session state", () => {
+	const entry = { text: "run tests", turn: 2, anchorMessageId: "a-2-1", createdAt: 100 }
+	const makeSession = (events, header = {}) => ({
+		header: { version: 4, id: "s1", isSeeded: false, ...header },
+		snapshotEvents: () => events,
+	})
+
+	assert.equal(
+		isPersistedSuggestionFresh(
+			entry,
+			makeSession([turnStart(2), humanMessage(2), assistantMessage(2, 1, [textBlock("ok")]), turnEnd(2)]),
+		),
+		true,
+	)
+	// Newer turn invalidates it.
+	assert.equal(
+		isPersistedSuggestionFresh(
+			entry,
+			makeSession([
+				turnStart(2),
+				humanMessage(2),
+				assistantMessage(2, 1, [textBlock("ok")]),
+				turnEnd(2),
+				turnStart(3),
+				humanMessage(3),
+				assistantMessage(3, 1, [textBlock("later")]),
+				turnEnd(3),
+			]),
+		),
+		false,
+	)
+	// Compaction after the turn invalidates it.
+	assert.equal(
+		isPersistedSuggestionFresh(
+			entry,
+			makeSession([
+				turnStart(2),
+				humanMessage(2),
+				assistantMessage(2, 1, [textBlock("ok")]),
+				turnEnd(2),
+				{
+					type: "user/message",
+					surfaceOp: { op: "replace", startSeq: 1, endSeq: 3 },
+					data: { id: "c1", role: "user", content: [textBlock("summary")], source: { kind: "compaction" } },
+				},
+			]),
+		),
+		false,
+	)
+	// Active running turn invalidates it.
+	assert.equal(
+		isPersistedSuggestionFresh(
+			entry,
+			makeSession([turnStart(2), humanMessage(2), assistantMessage(2, 1, [textBlock("ok")]), turnEnd(2), turnStart(3)]),
+		),
+		false,
+	)
+	// Missing/unloaded session never counts as fresh.
+	assert.equal(isPersistedSuggestionFresh(entry, null), false)
+	assert.equal(isPersistedSuggestionFresh(entry, undefined), false)
+	// Derived history that dropped the anchor invalidates it.
+	assert.equal(
+		isPersistedSuggestionFresh(entry, {
+			...makeSession([turnStart(2), humanMessage(2), assistantMessage(2, 1, [textBlock("ok")]), turnEnd(2)]),
+			deriveMessages: () => [{ id: "summary-1", role: "user", content: [textBlock("summary")] }],
+		}),
+		false,
+	)
+})
+
+test("failed or aborted second step clears prior assistant settlement and status-less credential errors stay blocked", () => {
+	// Multi-step turn: step 1 settles, step 2 sends a new request and ends with assistant/attempt.
+	const tracker = new SuggestionTracker()
+	tracker.onSessionEvent(turnStart(1))
+	tracker.onSessionEvent(humanMessage(1))
+	tracker.captureRequest(request("s1"))
+	tracker.onSessionEvent(assistantMessage(1, 1, [textBlock("step 1 answer")]))
+	// Step 2 starts a new request (already containing step 1) and fails without assistant/message.
+	tracker.captureRequest({
+		...request("s1"),
+		messages: [
+			...request("s1").messages,
+			{ id: "a-1-1", role: "assistant", content: [textBlock("step 1 answer")] },
+			{ id: "follow", role: "user", content: [textBlock("follow-up")] },
+		],
+	})
+	tracker.onSessionEvent({ type: "assistant/attempt", data: { turn: 1, step: 2 } })
+	const errorEnd = tracker.onSessionEvent({
+		type: "turn/end",
+		data: { turn: 1, reason: { kind: "error", error: { code: "TRANSIENT_TIMEOUT" } } },
+	})
+	assert.deepEqual(errorEnd, { type: "none", reason: "no_assistant_settlement" })
+
+	// Status-less MISSING_CREDENTIAL and INVALID_CREDENTIAL errors are blocked.
+	for (const code of ["MISSING_CREDENTIAL", "INVALID_CREDENTIAL"]) {
+		const credTracker = new SuggestionTracker()
+		credTracker.captureRequest(request("s1"))
+		credTracker.onSessionEvent(turnStart(1))
+		credTracker.onSessionEvent(humanMessage(1))
+		credTracker.onSessionEvent(assistantMessage(1, 1, [textBlock("partial")]))
+		assert.deepEqual(
+			credTracker.onSessionEvent({
+				type: "turn/end",
+				data: { turn: 1, reason: { kind: "error", error: { code } } },
+			}),
+			{ type: "none", reason: "turn_error_blocked" },
+		)
+	}
+})
+
+test("mid-turn surface replacement invalidates pre-replacement captures, settlements, and manual reconstruction", () => {
+	const tracker = new SuggestionTracker()
+	tracker.onSessionEvent(turnStart(1))
+	tracker.onSessionEvent(humanMessage(1))
+	tracker.captureRequest(request("s1"))
+	tracker.onSessionEvent(assistantMessage(1, 1, [textBlock("pre-compaction answer")]))
+	const replaceEvent = {
+		type: "user/message",
+		surfaceOp: { op: "replace", startSeq: 1, endSeq: 4 },
+		data: { id: "compact-mid", role: "user", content: [textBlock("summary")], source: { kind: "compaction" } },
+	}
+	assert.deepEqual(tracker.onSessionEvent(replaceEvent), {
+		type: "cancel_inflight",
+		reason: "history_replaced",
+	})
+	const ended = tracker.onSessionEvent(turnEnd(1))
+	assert.equal(ended.type, "none")
+
+	// Manual replay reconstruction rejects when derivedMessages replaced the anchor with a summary.
+	const replacedSession = {
+		id: "replaced-1",
+		header: { version: 4, id: "replaced-1", isSeeded: false },
+		snapshotEvents: () => [
+			turnStart(1),
+			humanMessage(1),
+			assistantMessage(1, 1, [textBlock("old answer")]),
+			replaceEvent,
+			turnEnd(1),
+		],
+		requestHeader: () => ({ config: { provider: "p", model: "m" } }),
+		deriveMessages: () => [{ id: "compact-mid", role: "user", content: [textBlock("summary")] }],
+	}
+	assert.equal(inspectSessionForReplay(replacedSession, "replaced-1").eligible, false)
+})
+
+test("turn/start notifies when clearing manual eligibility even if suggestion was already empty", () => {
+	const tracker = new SuggestionTracker()
+	const versions = []
+	tracker.onChange = (version) => versions.push(version)
+	tracker.captureRequest(request("s1"))
+	tracker.onSessionEvent(turnStart(1))
+	tracker.onSessionEvent(humanMessage(1))
+	tracker.onSessionEvent(assistantMessage(1, 1, [textBlock("done")]))
+	assert.equal(tracker.onSessionEvent(turnEnd(1)).type, "generate")
+	assert.equal(tracker.canManualGenerate(), true)
+
+	// New turn clears eligibleTurn while suggestion is null -> must bump version to wake waiters.
+	tracker.onSessionEvent(turnStart(2))
+	assert.equal(tracker.canManualGenerate(), false)
+	assert.deepEqual(versions, [1])
 })
