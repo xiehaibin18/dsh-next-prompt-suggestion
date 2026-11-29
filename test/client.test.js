@@ -1074,3 +1074,111 @@ test("touch swipe right manual trigger flashes empty feedback when generation re
 	assert.equal(ignored.end.defaultPrevented, false)
 	harness.unmount()
 })
+
+test("touch swipe right treats inputActions.insertText() === false as authoritative without calling setDraft or paste", () => {
+	const dom = createComposerDom({ current: { text: "respect refusal" } })
+	dom.document.activeElement = null
+	let setDraftCalls = 0
+	let pasteCalls = 0
+	dom.editor.onDispatchEvent = (event) => {
+		if (event.type === "paste") pasteCalls += 1
+	}
+	const inputActions = {
+		captureInsertion: () => ({ start: 0, end: 0, draftRev: 9 }),
+		insertText: () => false,
+		setDraft: () => {
+			setDraftCalls += 1
+		},
+	}
+	mountSuggestion(dom, { inputActions })
+
+	const { end } = performSwipe(dom, { startX: 100, startY: 500, endX: 180, endY: 500 })
+	assert.equal(end.defaultPrevented, false)
+	assert.equal(setDraftCalls, 0)
+	assert.equal(pasteCalls, 0)
+	assert.equal(dom.editor.textContent, "")
+})
+
+test("delayed POST already_present response cannot resurrect a suggestion cleared by a newer GET", async () => {
+	const dom = createComposerDom({ current: null, placeholder: true, lang: "en-US" })
+	dom.document.activeElement = null
+	const parkedTimers = []
+	const fetchCalls = []
+	let resolveHanging = null
+	let resolvePost = null
+	let state = { suggestion: null, v: 1, tracked: false, canGenerate: true, generating: false }
+	const server = {
+		respond(url, init) {
+			if (init?.method === "POST") {
+				return new Promise((resolve) => {
+					resolvePost = resolve
+				})
+			}
+			const known = new URL(url, "http://localhost").searchParams.get("v")
+			if (known !== null && Number(known) === state.v) {
+				return new Promise((resolve) => {
+					resolveHanging = resolve
+				})
+			}
+			const snapshot = state
+			return { ok: true, status: 200, json: async () => snapshot }
+		},
+		push(next) {
+			state = next
+			const pending = resolveHanging
+			resolveHanging = null
+			pending?.({ ok: true, status: 200, json: async () => state })
+		},
+	}
+	const { harness } = await mountProductionSuggestion({ dom, parkedTimers, server, fetchCalls })
+	const ghost = () => dom.card.querySelector('[data-next-prompt-suggestion-ghost="true"]')
+	await settleAll()
+
+	// Trigger POST, then deliver a newer GET clearing the state at v=3 BEFORE POST resolves with stale v=2.
+	performSwipe(dom, { startX: 100, startY: 500, endX: 180, endY: 500 })
+	await settleAll()
+	server.push({ suggestion: null, v: 3, tracked: true, canGenerate: false, generating: false })
+	await settleAll()
+	while (parkedTimers.length > 0) parkedTimers.shift()()
+	assert.equal(ghost(), null)
+
+	resolvePost?.({
+		ok: true,
+		status: 200,
+		json: async () => ({ status: "already_present", suggestion: { text: "stale ghost" }, v: 2 }),
+	})
+	await settleAll()
+	assert.equal(ghost(), null)
+	harness.unmount()
+})
+
+test("legacy textarea copy restores focus to a previously focused control when selection moves focus", async () => {
+	const dom = createComposerDom({ current: { text: "copy restore" }, lang: "en-US" })
+	const previousControl = {
+		focusCalls: 0,
+		focus() {
+			this.focusCalls += 1
+			dom.document.activeElement = this
+		},
+	}
+	dom.document.activeElement = previousControl
+	const originalCreate = dom.document.createElement.bind(dom.document)
+	dom.document.createElement = (tag) => {
+		const node = originalCreate(tag)
+		if (tag === "textarea") {
+			node.select = () => {
+				dom.document.activeElement = node
+			}
+		}
+		return node
+	}
+	mountSuggestion(dom, {
+		windowOverrides: { isSecureContext: false },
+		environment: { setTimeout: () => 1 },
+	})
+
+	performSwipe(dom, { startX: 220, startY: 500, endX: 140, endY: 500 })
+	await settle()
+	assert.equal(previousControl.focusCalls, 1)
+	assert.equal(dom.document.activeElement, previousControl)
+})

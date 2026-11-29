@@ -1075,7 +1075,7 @@ test("suggestions persist across host restarts and survive shutdown session/disp
 		})
 		const restored = await queryRoute(secondHost, targetSession.id, 0)
 		assert.equal(restored.statusCode, 200)
-		assert.equal(restored.payload.tracked, true)
+		assert.equal(restored.payload.tracked, false)
 		assert.equal(restored.payload.v, 1)
 		assert.equal(restored.payload.suggestion.text, "survive restart")
 		await secondHost.dispose()
@@ -1182,4 +1182,217 @@ test("POST triggers on-demand generation for an eligible loaded session and reje
 	const rejected = await triggerRoute(harness, erroredSession.id)
 	assert.equal(rejected.statusCode, 409)
 	assert.equal(rejected.payload.reason, "last_turn_errored")
+})
+
+test("legacy route auth prefers connection.admit over requestRejection and requires explicit owner", async () => {
+	let admission = { peer: { principal: { kind: "guest" } } }
+	let requestRejectionCalls = 0
+	const harness = createHarness({
+		connection: {
+			requestRejection() {
+				requestRejectionCalls += 1
+				return undefined
+			},
+			admit() {
+				return admission
+			},
+		},
+	})
+	capture(harness, modelRequest("legacy-dual"))
+
+	assert.equal((await queryRoute(harness, "legacy-dual")).statusCode, 403)
+	assert.equal(requestRejectionCalls, 0)
+
+	// An object with no principal must fail closed (403).
+	admission = {}
+	assert.equal((await queryRoute(harness, "legacy-dual")).statusCode, 403)
+
+	admission = { peer: { principal: { kind: "owner" } } }
+	assert.equal((await queryRoute(harness, "legacy-dual")).statusCode, 200)
+})
+
+test("persisted entries stay pending until session load, wake waiters on session/created, resist harmless events, and never evict active trackers", async () => {
+	const scratch = await mkdtemp(join(tmpdir(), "dsh-nps-hydration-"))
+	const previousHome = process.env.DSH_HOME
+	process.env.DSH_HOME = scratch
+	try {
+		const target = session("hydrate-s1")
+		const first = createHarness({
+			config: { persistState: true },
+			streams: [
+				fixedStream([
+					{ type: "text-delta", index: 0, text: "verified after load" },
+					{ type: "finish", reason: { kind: "stop" } },
+				]),
+			],
+		})
+		capture(first, modelRequest(target.id))
+		runCleanHumanTurn(first, target)
+		await settle()
+		await first.dispose()
+
+		// Restart with empty ctx.sessions (session not loaded yet): GET must NOT serve unverified text.
+		const sessionsMap = new Map()
+		const second = createHarness({ config: { persistState: true }, sessions: sessionsMap })
+		const beforeLoad = await queryRoute(second, target.id)
+		assert.equal(beforeLoad.payload.suggestion, null)
+		assert.equal(beforeLoad.payload.v, 0)
+		const parked = await queryRoute(second, target.id, 0)
+		assert.equal(parked.writableEnded, false)
+
+		// Harmless non-lifecycle event before GET must not allocate a tracker or hide the persisted entry.
+		second.emit("session/event", target, { type: "model/selection", data: { model: "m" } })
+
+		// Fill all 256 active tracker slots to confirm reading persisted state never evicts them.
+		for (let i = 0; i < 256; i += 1) capture(second, modelRequest(`active-${String(i)}`))
+
+		// Load the matching session -> parked GET wakes immediately with verified text, and active-0 survives.
+		const matchingLive = {
+			...target,
+			snapshotEvents: () => [turnStart(1), humanMessage(1), assistantMessage(1), turnEnd(1)],
+		}
+		sessionsMap.set(target.id, matchingLive)
+		second.emit("session/created", matchingLive)
+		assert.equal(parked.writableEnded, true)
+		assert.equal(parked.payload.suggestion.text, "verified after load")
+		assert.equal((await queryRoute(second, "active-0")).payload.tracked, true)
+		await second.dispose()
+
+		// Restart again, poll before load, then announce a session that already opened a new turn -> purged & stays null.
+		const sessionsMap2 = new Map()
+		const third = createHarness({ config: { persistState: true }, sessions: sessionsMap2 })
+		assert.equal((await queryRoute(third, target.id)).payload.suggestion, null)
+		const movedLive = {
+			...target,
+			snapshotEvents: () => [turnStart(1), humanMessage(1), assistantMessage(1), turnEnd(1), turnStart(2)],
+		}
+		sessionsMap2.set(target.id, movedLive)
+		third.emit("session/created", movedLive)
+		assert.equal((await queryRoute(third, target.id)).payload.suggestion, null)
+		await third.dispose()
+	} finally {
+		if (previousHome === undefined) delete process.env.DSH_HOME
+		else process.env.DSH_HOME = previousHome
+		await rm(scratch, { recursive: true, force: true })
+	}
+})
+
+test("cancelling manual generation clears generating flag immediately and wakes waiters", async () => {
+	const pending = createPendingStream()
+	const live = {
+		id: "manual-cancel",
+		header: { version: 4, id: "manual-cancel", isSeeded: false },
+		seq: 4,
+		snapshotEvents: () => [turnStart(1), humanMessage(1), assistantMessage(1, "done"), turnEnd(1)],
+		requestHeader: () => ({ config: { provider: "p", model: "m" } }),
+		deriveMessages: () => [message("u-1", "user", "hi"), message("assistant-1", "assistant", "done")],
+	}
+	const harness = createHarness({
+		sessions: new Map([[live.id, live]]),
+		streams: [pending.stream],
+	})
+	const started = await triggerRoute(harness, live.id)
+	assert.equal(started.statusCode, 202)
+	await pending.started
+	const whileRunning = await queryRoute(harness, live.id)
+	assert.equal(whileRunning.payload.generating, true)
+	const waiter = await queryRoute(harness, live.id, whileRunning.payload.v)
+	assert.equal(waiter.writableEnded, false)
+
+	// Opening a new turn cancels manual generation and clears generating immediately.
+	harness.emit("session/event", live, turnStart(2))
+	await pending.aborted
+	await settle()
+	assert.equal(waiter.writableEnded, true)
+	assert.equal(waiter.payload.generating, false)
+	assert.equal((await queryRoute(harness, live.id)).payload.generating, false)
+})
+
+test("routine GET polls cache eligibility by session revision and POST derives messages at most once", async () => {
+	let deriveCalls = 0
+	let toolHistoryCalls = 0
+	const live = {
+		id: "cached-eligible",
+		header: { version: 4, id: "cached-eligible", isSeeded: false },
+		seq: 10,
+		snapshotEvents: () => [turnStart(1), humanMessage(1), assistantMessage(1, "done"), turnEnd(1)],
+		requestHeader: () => ({ config: { provider: "p", model: "m" } }),
+		toolHistory: () => {
+			toolHistoryCalls += 1
+			return { tools: [], updates: [] }
+		},
+		deriveMessages: () => {
+			deriveCalls += 1
+			return [message("u-1", "user", "hi"), message("assistant-1", "assistant", "done")]
+		},
+	}
+	const harness = createHarness({
+		sessions: new Map([[live.id, live]]),
+		streams: [
+			fixedStream([
+				{ type: "text-delta", index: 0, text: "next step" },
+				{ type: "finish", reason: { kind: "stop" } },
+			]),
+		],
+	})
+
+	// Three consecutive GET polls at the same seq compute eligibility only once and never clone toolHistory.
+	assert.equal((await queryRoute(harness, live.id)).payload.canGenerate, true)
+	assert.equal((await queryRoute(harness, live.id)).payload.canGenerate, true)
+	assert.equal((await queryRoute(harness, live.id)).payload.canGenerate, true)
+	assert.equal(deriveCalls, 1)
+	assert.equal(toolHistoryCalls, 0)
+
+	// Single POST materializes the replay exactly once.
+	deriveCalls = 0
+	const post = await triggerRoute(harness, live.id)
+	assert.equal(post.statusCode, 202)
+	assert.equal(deriveCalls, 1)
+	assert.equal(toolHistoryCalls, 1)
+	await settle()
+})
+
+test("tracked waiter cap bounds concurrent hanging GETs and returns backoff when full", async () => {
+	const harness = createHarness()
+	capture(harness, modelRequest("bounded-tracked"))
+	const held = []
+	for (let i = 0; i < 128; i += 1) {
+		const res = await queryRoute(harness, "bounded-tracked", 0)
+		assert.equal(res.writableEnded, false)
+		held.push(res)
+	}
+	// 129th matching-version GET must not be retained; responds immediately with backoffMs.
+	const overflow = await queryRoute(harness, "bounded-tracked", 0)
+	assert.equal(overflow.writableEnded, true)
+	assert.equal(overflow.statusCode, 200)
+	assert.ok(overflow.payload.backoffMs > 0)
+	await harness.dispose()
+})
+
+test("session/created wakes a parked v=0 GET when a restarted session becomes manually eligible", async () => {
+	const sessionsMap = new Map()
+	const harness = createHarness({ sessions: sessionsMap })
+	const parked = await queryRoute(harness, "late-load-eligible", 0)
+	assert.equal(parked.writableEnded, false)
+
+	const live = {
+		id: "late-load-eligible",
+		header: { version: 4, id: "late-load-eligible", isSeeded: false },
+		seq: 4,
+		snapshotEvents: () => [turnStart(1), humanMessage(1), assistantMessage(1, "done"), turnEnd(1)],
+		requestHeader: () => ({ config: { provider: "p", model: "m" } }),
+		deriveMessages: () => [message("u-1", "user", "hi"), message("assistant-1", "assistant", "done")],
+	}
+	sessionsMap.set(live.id, live)
+	harness.emit("session/created", live)
+	assert.equal(parked.writableEnded, true)
+	assert.equal(parked.payload.canGenerate, true)
+	assert.equal(parked.payload.v, 1)
+
+	// Next hanging GET on v=1 wakes immediately when a new turn starts and clears eligibility.
+	const parkedAfter = await queryRoute(harness, live.id, 1)
+	assert.equal(parkedAfter.writableEnded, false)
+	harness.emit("session/event", live, turnStart(2))
+	assert.equal(parkedAfter.writableEnded, true)
+	assert.equal(parkedAfter.payload.canGenerate, false)
 })

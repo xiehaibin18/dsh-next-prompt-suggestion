@@ -11,19 +11,19 @@ Ported from the proven [Mentat next-prompt suggestion](https://github.com/Herbin
 ```text
 llm/stream waterfall ─► capture the last ordinary conversation request (detached full request)
         │
-session/event turn/end ─► gate: completed / user-aborted / non-quota error human turn, final assistant has no tool calls
-        │
-ctx.llm.stream() ─► replay [...captured messages, final assistant, <instruction>]
+session/event turn/end ─► gate: completed (clean or paired concluding-tool) / user-aborted / non-hard-failure error human turn
+        │                (or manual POST on an eligible idle session after restart / empty outcome)
+ctx.llm.stream() ─► replay [...captured messages, final assistant, (paired tool results,) <instruction>]
         │                same request fields and prefix → upstream prompt cache hits
         │
 normalize ─► single line, ≤ max chars, quotes stripped, silent-on-doubt
         │
-exact route GET /api/plugins/next-prompt-suggestion?session=<id>
+exact route GET / POST /api/plugins/next-prompt-suggestion?session=<id>
         │
-browser half ─► placeholder takeover: ghost node mirroring the native placeholder (hanging GET, instant)
+browser half ─► placeholder takeover: ghost node mirroring the native placeholder (hanging GET, instant; touch swipe-right POST trigger)
 ```
 
-Invalidation is structural: every `turn/start` aborts any in-flight replay and drops the previous suggestion, and a surface `replace` event (manual `/compact` rewrites history between turns without opening one) does the same while also stopping a generation from publishing onto the replaced context. A suggestion can never outlive the context it belongs to. Eligible turns require a human prompt (`source.kind` of `"user"` or `"retry"`) and include `completed`, user-cancelled `aborted` (`reason.kind === "user"`), and non-hard-failure `error` endings (explicitly skipping `QUOTA`, `ACCOUNT_QUOTA`, `RATE_LIMIT`, `AUTH`, `CONTEXT_WINDOW_EXCEEDED`, `NO_ADAPTER`, `INVALID_MODEL_CONTEXT`, and HTTP `401/402/403/429` failures). Aborted and error turns require a tool-call-free final assistant message; `completed` turns also accept concluding tool calls (such as PMR delivery) once every final-step tool call has its paired `tool/result` appended before the instruction. The replay is an ordinary `ctx.llm.stream()` call: it keeps the captured `toolHistory`, `sessionId`, `maxTokens`, `stop`, and every other request field, stamps `purpose: "next-prompt-suggestion"` (model-hidden transport metadata in DSH, preserving prompt-cache hits while making calls attributable in logs and extensions), uses a fresh cancellation signal, and is excluded from capture by both `purpose` and exact request-object ownership. It never retries transport, rate-limit, error, cancellation, or truncation failures.
+Invalidation is structural: every `turn/start` aborts any in-flight replay and drops the previous suggestion, and a surface `replace` event (manual `/compact` rewrites history between turns without opening one) does the same while also stopping a generation from publishing onto the replaced context. A suggestion can never outlive the context it belongs to. Eligible turns require a human prompt (`source.kind` of `"user"` or `"retry"`) and include `completed`, user-cancelled `aborted` (`reason.kind === "user"`), and non-hard-failure `error` endings (explicitly skipping `QUOTA`, `ACCOUNT_QUOTA`, `RATE_LIMIT`, `AUTH`, `MISSING_CREDENTIAL`, `INVALID_CREDENTIAL`, `CONTEXT_WINDOW_EXCEEDED`, `NO_ADAPTER`, `INVALID_MODEL_CONTEXT`, and HTTP `401/402/403/429` failures). Aborted and error turns require a tool-call-free final assistant message; `completed` turns also accept concluding tool calls (such as PMR delivery) once every final-step tool call has its paired `tool/result` appended before the instruction. The replay is an ordinary `ctx.llm.stream()` call: it keeps the captured `toolHistory`, `sessionId`, `maxTokens`, `stop`, and every other request field, stamps `purpose: "next-prompt-suggestion"` (model-hidden transport metadata in DSH, preserving prompt-cache hits while making calls attributable in logs and extensions), uses a fresh cancellation signal, and is excluded from capture by both `purpose` and exact request-object ownership. It never retries transport, rate-limit, error, cancellation, or truncation failures.
 
 The attempt's terminal state decides. Only a `finish` reason of `stop` can produce a suggestion. A tool-call delta, a complete tool-call block, or a `tool-calls` finish rejects the attempt and gets exactly one retry with the same request prefix plus one rejection paragraph; tools are never executed. A second tool-call ending fails. Error, aborted, max-tokens, unknown, missing, and truncated finishes are rejected without salvaging earlier text. (Earlier diagnostics recorded an ostensibly empty replay from an abandoned synthetic tool-result shape, but those logs did not retain the finish reason, so the historical cause remains unverified.)
 

@@ -11,19 +11,19 @@
 ```text
 llm/stream waterfall ─► 捕获该会话最后一次普通对话请求（完整字段，独立拷贝）
         │
-session/event turn/end ─► 门闩：completed / 用户打断 / 非额度类错误的人类回合，最终 assistant 无工具调用
-        │
-ctx.llm.stream() ─► 重放 [...捕获的 messages, 最终 assistant, <指令>]
+session/event turn/end ─► 门闩：completed（无工具或已配齐终结工具结果）/ 用户打断 / 非硬故障错误的人类回合
+        │                （或在重启/空建议后的合格空闲会话上通过 POST 手动触发）
+ctx.llm.stream() ─► 重放 [...捕获的 messages, 最终 assistant, (配对 tool results,) <指令>]
         │                同请求字段与前缀 → 命中上游 prompt 缓存
         │
 归一化 ─► 单行、≤ 最大字符数、剥引号、不确定则沉默
         │
-exact 路由 GET /api/plugins/next-prompt-suggestion?session=<id>
+exact 路由 GET / POST /api/plugins/next-prompt-suggestion?session=<id>
         │
-浏览器半 ─► placeholder 接管：镜像原生 placeholder 的 ghost 节点（hanging GET，即时）
+浏览器半 ─► placeholder 接管：镜像原生 placeholder 的 ghost 节点（hanging GET 即时推送；触控右滑 POST 触发生成）
 ```
 
-失效是结构性的：每个 `turn/start` 都会中止进行中的重放并丢弃上一条建议；surface `replace` 事件（回合之外的手动 `/compact` 会改写历史、不开启新回合）同样如此，并阻止进行中的生成把结果发布到已替换的上下文上。建议不可能活过它所属的上下文。允许生成建议的回合需由人类发起（`source.kind` 为 `"user"` 或 `"retry"`），涵盖 `completed`、用户主动取消的 `aborted`（`reason.kind === "user"`）以及非硬故障的 `error` 回合（明确跳过 `QUOTA`、`ACCOUNT_QUOTA`、`RATE_LIMIT`、`AUTH`、`CONTEXT_WINDOW_EXCEEDED`、`NO_ADAPTER`、`INVALID_MODEL_CONTEXT` 及 HTTP `401/402/403/429` 错误）。打断与错误回合要求最终 assistant 消息不含工具调用；正常 `completed` 回合在所有终结工具调用（如 PMR 渲染交付）均已配齐对应 `tool/result` 时同样放行，并将对应 `tool/result` 拼在指令之前。重放是一次普通的 `ctx.llm.stream()` 调用：保留捕获请求中的 `toolHistory`、`sessionId`、`maxTokens`、`stop` 及其他全部字段，标上 `purpose: "next-prompt-suggestion"`（在 DSH 中仅作为对模型不可见的传输/扩展元信息，不影响上游 prompt cache 命中，同时方便日志与扩展归因），使用新的取消信号，并通过 `purpose` 与精确的请求对象归属双重避免被再次捕获。传输、限流、错误、取消或截断均不重试。
+失效是结构性的：每个 `turn/start` 都会中止进行中的重放并丢弃上一条建议；surface `replace` 事件（回合之外的手动 `/compact` 会改写历史、不开启新回合）同样如此，并阻止进行中的生成把结果发布到已替换的上下文上。建议不可能活过它所属的上下文。允许生成建议的回合需由人类发起（`source.kind` 为 `"user"` 或 `"retry"`），涵盖 `completed`、用户主动取消的 `aborted`（`reason.kind === "user"`）以及非硬故障的 `error` 回合（明确跳过 `QUOTA`、`ACCOUNT_QUOTA`、`RATE_LIMIT`、`AUTH`、`MISSING_CREDENTIAL`、`INVALID_CREDENTIAL`、`CONTEXT_WINDOW_EXCEEDED`、`NO_ADAPTER`、`INVALID_MODEL_CONTEXT` 及 HTTP `401/402/403/429` 错误）。打断与错误回合要求最终 assistant 消息不含工具调用；正常 `completed` 回合在所有终结工具调用（如 PMR 渲染交付）均已配齐对应 `tool/result` 时同样放行，并将对应 `tool/result` 拼在指令之前。重放是一次普通的 `ctx.llm.stream()` 调用：保留捕获请求中的 `toolHistory`、`sessionId`、`maxTokens`、`stop` 及其他全部字段，标上 `purpose: "next-prompt-suggestion"`（在 DSH 中仅作为对模型不可见的传输/扩展元信息，不影响上游 prompt cache 命中，同时方便日志与扩展归因），使用新的取消信号，并通过 `purpose` 与精确的请求对象归属双重避免被再次捕获。传输、限流、错误、取消或截断均不重试。
 
 以尝试的**终止状态**判定：只有 `finish` 原因为 `stop` 才能产出建议。出现 tool-call delta、完整 tool-call block 或 `tool-calls` finish 时，该尝试作废并**恰好重试一轮**：沿用相同请求前缀，仅在指令后追加拒绝说明；工具从不执行，第二次仍以工具调用结束即失败。error、aborted、max-tokens、未知、缺失或截断的 finish 都不会采纳此前文本。（早期诊断曾记录一种已弃用的伪造工具结果形状看似返回空重放，但日志未保留结束原因，历史成因仍未确认。）
 

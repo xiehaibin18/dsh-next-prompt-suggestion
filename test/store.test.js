@@ -403,6 +403,7 @@ test("a generate action records the context version it started against", () => {
 		data: assistantMessage(1, 1, [textBlock("done")]).data,
 	})
 	tracker.onSessionEvent(turnStart(2))
+	tracker.captureRequest(request("s1"))
 	tracker.onSessionEvent(humanMessage(2))
 	tracker.onSessionEvent(assistantMessage(2, 1, [textBlock("done again")]))
 	const action = tracker.onSessionEvent(turnEnd(2))
@@ -505,6 +506,17 @@ test("inspectSessionForReplay reconstructs eligible idle sessions and rejects er
 			},
 			turnEnd(1),
 		],
+		derivedMessages: [
+			{ id: "u-1", role: "user", content: [textBlock("render")], source: { kind: "user" } },
+			{ id: "a-1-1", role: "assistant", content: [toolCallBlock("run_code")], source: { kind: "model" } },
+			{
+				id: "t-1-1",
+				role: "tool",
+				toolCallId: "call-run_code",
+				source: { kind: "tool", callId: "call-run_code" },
+				content: [textBlock('{"delivered":"markdown"}')],
+			},
+		],
 	})
 	assert.equal(inspectSessionForReplay(pmr, "live-1").eligible, true)
 })
@@ -566,4 +578,107 @@ test("isPersistedSuggestionFresh verifies persisted entries against loaded sessi
 		),
 		false,
 	)
+	// Missing/unloaded session never counts as fresh.
+	assert.equal(isPersistedSuggestionFresh(entry, null), false)
+	assert.equal(isPersistedSuggestionFresh(entry, undefined), false)
+	// Derived history that dropped the anchor invalidates it.
+	assert.equal(
+		isPersistedSuggestionFresh(entry, {
+			...makeSession([turnStart(2), humanMessage(2), assistantMessage(2, 1, [textBlock("ok")]), turnEnd(2)]),
+			deriveMessages: () => [{ id: "summary-1", role: "user", content: [textBlock("summary")] }],
+		}),
+		false,
+	)
+})
+
+test("failed or aborted second step clears prior assistant settlement and status-less credential errors stay blocked", () => {
+	// Multi-step turn: step 1 settles, step 2 sends a new request and ends with assistant/attempt.
+	const tracker = new SuggestionTracker()
+	tracker.onSessionEvent(turnStart(1))
+	tracker.onSessionEvent(humanMessage(1))
+	tracker.captureRequest(request("s1"))
+	tracker.onSessionEvent(assistantMessage(1, 1, [textBlock("step 1 answer")]))
+	// Step 2 starts a new request (already containing step 1) and fails without assistant/message.
+	tracker.captureRequest({
+		...request("s1"),
+		messages: [
+			...request("s1").messages,
+			{ id: "a-1-1", role: "assistant", content: [textBlock("step 1 answer")] },
+			{ id: "follow", role: "user", content: [textBlock("follow-up")] },
+		],
+	})
+	tracker.onSessionEvent({ type: "assistant/attempt", data: { turn: 1, step: 2 } })
+	const errorEnd = tracker.onSessionEvent({
+		type: "turn/end",
+		data: { turn: 1, reason: { kind: "error", error: { code: "TRANSIENT_TIMEOUT" } } },
+	})
+	assert.deepEqual(errorEnd, { type: "none", reason: "no_assistant_settlement" })
+
+	// Status-less MISSING_CREDENTIAL and INVALID_CREDENTIAL errors are blocked.
+	for (const code of ["MISSING_CREDENTIAL", "INVALID_CREDENTIAL"]) {
+		const credTracker = new SuggestionTracker()
+		credTracker.captureRequest(request("s1"))
+		credTracker.onSessionEvent(turnStart(1))
+		credTracker.onSessionEvent(humanMessage(1))
+		credTracker.onSessionEvent(assistantMessage(1, 1, [textBlock("partial")]))
+		assert.deepEqual(
+			credTracker.onSessionEvent({
+				type: "turn/end",
+				data: { turn: 1, reason: { kind: "error", error: { code } } },
+			}),
+			{ type: "none", reason: "turn_error_blocked" },
+		)
+	}
+})
+
+test("mid-turn surface replacement invalidates pre-replacement captures, settlements, and manual reconstruction", () => {
+	const tracker = new SuggestionTracker()
+	tracker.onSessionEvent(turnStart(1))
+	tracker.onSessionEvent(humanMessage(1))
+	tracker.captureRequest(request("s1"))
+	tracker.onSessionEvent(assistantMessage(1, 1, [textBlock("pre-compaction answer")]))
+	const replaceEvent = {
+		type: "user/message",
+		surfaceOp: { op: "replace", startSeq: 1, endSeq: 4 },
+		data: { id: "compact-mid", role: "user", content: [textBlock("summary")], source: { kind: "compaction" } },
+	}
+	assert.deepEqual(tracker.onSessionEvent(replaceEvent), {
+		type: "cancel_inflight",
+		reason: "history_replaced",
+	})
+	const ended = tracker.onSessionEvent(turnEnd(1))
+	assert.equal(ended.type, "none")
+
+	// Manual replay reconstruction rejects when derivedMessages replaced the anchor with a summary.
+	const replacedSession = {
+		id: "replaced-1",
+		header: { version: 4, id: "replaced-1", isSeeded: false },
+		snapshotEvents: () => [
+			turnStart(1),
+			humanMessage(1),
+			assistantMessage(1, 1, [textBlock("old answer")]),
+			replaceEvent,
+			turnEnd(1),
+		],
+		requestHeader: () => ({ config: { provider: "p", model: "m" } }),
+		deriveMessages: () => [{ id: "compact-mid", role: "user", content: [textBlock("summary")] }],
+	}
+	assert.equal(inspectSessionForReplay(replacedSession, "replaced-1").eligible, false)
+})
+
+test("turn/start notifies when clearing manual eligibility even if suggestion was already empty", () => {
+	const tracker = new SuggestionTracker()
+	const versions = []
+	tracker.onChange = (version) => versions.push(version)
+	tracker.captureRequest(request("s1"))
+	tracker.onSessionEvent(turnStart(1))
+	tracker.onSessionEvent(humanMessage(1))
+	tracker.onSessionEvent(assistantMessage(1, 1, [textBlock("done")]))
+	assert.equal(tracker.onSessionEvent(turnEnd(1)).type, "generate")
+	assert.equal(tracker.canManualGenerate(), true)
+
+	// New turn clears eligibleTurn while suggestion is null -> must bump version to wake waiters.
+	tracker.onSessionEvent(turnStart(2))
+	assert.equal(tracker.canManualGenerate(), false)
+	assert.deepEqual(versions, [1])
 })
