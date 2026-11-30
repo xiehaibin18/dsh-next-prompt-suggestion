@@ -1182,3 +1182,133 @@ test("legacy textarea copy restores focus to a previously focused control when s
 	assert.equal(previousControl.focusCalls, 1)
 	assert.equal(dom.document.activeElement, previousControl)
 })
+
+test("Tab in focused empty eligible editor triggers on-demand generation and can then accept it", async () => {
+	const dom = createComposerDom({ current: null, placeholder: true, lang: "zh-CN" })
+	const parkedTimers = []
+	const fetchCalls = []
+	const postCalls = []
+	let resolveHanging = null
+	let state = { suggestion: null, v: 1, tracked: false, canGenerate: true, generating: false }
+	const server = {
+		respond(url, init) {
+			if (init?.method === "POST") {
+				postCalls.push(url)
+				return { ok: true, status: 202, json: async () => ({ status: "started" }) }
+			}
+			const known = new URL(url, "http://localhost").searchParams.get("v")
+			if (known !== null && Number(known) === state.v) {
+				return new Promise((resolve) => {
+					resolveHanging = resolve
+				})
+			}
+			const snapshot = state
+			return { ok: true, status: 200, json: async () => snapshot }
+		},
+		push(next) {
+			state = next
+			const pending = resolveHanging
+			resolveHanging = null
+			pending?.({ ok: true, status: 200, json: async () => state })
+		},
+	}
+	const { harness } = await mountProductionSuggestion({ dom, parkedTimers, server, fetchCalls })
+	const ghost = () => dom.card.querySelector('[data-next-prompt-suggestion-ghost="true"]')
+	await settleAll()
+	assert.equal(ghost(), null)
+
+	// Guard checks: toolbar focus, modifier, open menu, and non-empty draft must keep normal Tab.
+	dom.document.activeElement = dom.toolbar
+	assert.equal(tabEvent(dom, dom.toolbar).defaultPrevented, false)
+	dom.document.activeElement = dom.editor
+	assert.equal(tabEvent(dom, dom.paragraph, { shiftKey: true }).defaultPrevented, false)
+	const listbox = dom.document.createElement("div")
+	listbox.setAttribute("role", "listbox")
+	dom.card.append(listbox)
+	assert.equal(tabEvent(dom, dom.paragraph).defaultPrevented, false)
+	listbox.remove()
+	dom.editor.textContent = "typed"
+	assert.equal(tabEvent(dom, dom.paragraph).defaultPrevented, false)
+	dom.editor.textContent = ""
+	assert.equal(postCalls.length, 0)
+
+	// Valid Tab on focused empty eligible editor triggers generation and intercepts focus move.
+	const triggerTab = tabEvent(dom, dom.paragraph)
+	assert.equal(triggerTab.defaultPrevented, true)
+	assert.equal(triggerTab.propagationStopped, true)
+	assert.equal(postCalls.length, 1)
+	assert.equal(ghost().textContent, "正在生成建议…")
+
+	// Second Tab while already generating does not fire a duplicate POST.
+	assert.equal(tabEvent(dom, dom.paragraph).defaultPrevented, false)
+	assert.equal(postCalls.length, 1)
+
+	// Host emits suggestion -> ghost updates -> next Tab accepts into draft.
+	server.push({
+		suggestion: { text: "add unit tests" },
+		v: 2,
+		tracked: true,
+		canGenerate: false,
+		generating: false,
+	})
+	await settleAll()
+	assert.equal(ghost().textContent, "add unit tests")
+
+	const acceptTab = tabEvent(dom, dom.paragraph)
+	assert.equal(acceptTab.defaultPrevented, true)
+	assert.equal(acceptTab.propagationStopped, true)
+	assert.deepEqual(dom.execCalls, [{ command: "insertText", text: "add unit tests" }])
+	assert.equal(dom.editor.textContent, "add unit tests")
+	harness.unmount()
+})
+
+test("Tab preserves normal navigation when session is ineligible and flashes empty feedback on empty generation", async () => {
+	const dom = createComposerDom({ current: null, placeholder: true, lang: "en-US" })
+	const parkedTimers = []
+	const fetchCalls = []
+	const postCalls = []
+	let resolveHanging = null
+	let state = { suggestion: null, v: 1, tracked: false, canGenerate: true, generating: false }
+	const server = {
+		respond(url, init) {
+			if (init?.method === "POST") {
+				postCalls.push(url)
+				return { ok: true, status: 202, json: async () => ({ status: "started" }) }
+			}
+			const known = new URL(url, "http://localhost").searchParams.get("v")
+			if (known !== null && Number(known) === state.v) {
+				return new Promise((resolve) => {
+					resolveHanging = resolve
+				})
+			}
+			const snapshot = state
+			return { ok: true, status: 200, json: async () => snapshot }
+		},
+		push(next) {
+			state = next
+			const pending = resolveHanging
+			resolveHanging = null
+			pending?.({ ok: true, status: 200, json: async () => state })
+		},
+	}
+	const { harness } = await mountProductionSuggestion({ dom, parkedTimers, server, fetchCalls })
+	const ghost = () => dom.card.querySelector('[data-next-prompt-suggestion-ghost="true"]')
+	await settleAll()
+
+	const triggerTab = tabEvent(dom, dom.paragraph)
+	assert.equal(triggerTab.defaultPrevented, true)
+	assert.equal(postCalls.length, 1)
+	assert.equal(ghost().textContent, "Generating suggestion…")
+
+	// Empty completion flashes "No suggestion", then clears and leaves Tab as normal navigation.
+	server.push({ suggestion: null, v: 2, tracked: true, canGenerate: false, generating: false })
+	await settleAll()
+	assert.equal(ghost().textContent, "No suggestion")
+	parkedTimers.shift()()
+	assert.equal(ghost(), null)
+
+	const normalTab = tabEvent(dom, dom.paragraph)
+	assert.equal(normalTab.defaultPrevented, false)
+	assert.equal(postCalls.length, 1)
+	harness.unmount()
+})
