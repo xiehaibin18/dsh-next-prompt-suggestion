@@ -1,10 +1,13 @@
 {
 	"name": "dsh-next-prompt-suggestion",
 	"description": "Next-prompt suggestion for DeepSeek Harness: replays the session's last model request after a human turn and offers the predicted next user input in the empty composer placeholder",
-	"version": "0.2.1",
+	"version": "0.2.2",
 	"private": true,
 	"type": "module",
 	"license": "MIT",
+	"engines": {
+		"dsh": "^0.2.2-rc.1"
+	},
 	"repository": {
 		"type": "git",
 		"url": "git+ssh://git@github.com/xiehaibin18/dsh-next-prompt-suggestion.git"
