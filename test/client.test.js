@@ -294,9 +294,27 @@ const createDynamicReactHarness = (documentRef, mountTarget) => {
 	let currentTree = null
 	let mountedComponent = null
 	let mountedProps = null
+	let flushing = false
+	let needsRender = false
 
 	const depsEqual = (a, b) =>
 		Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((value, index) => Object.is(value, b[index]))
+
+	const scheduleRender = () => {
+		if (flushing) {
+			needsRender = true
+			return
+		}
+		do {
+			needsRender = false
+			flushing = true
+			try {
+				render()
+			} finally {
+				flushing = false
+			}
+		} while (needsRender)
+	}
 
 	const react = {
 		createElement: (type, props, ...children) => {
@@ -318,8 +336,10 @@ const createDynamicReactHarness = (documentRef, mountTarget) => {
 			if (slots[index] === undefined) slots[index] = { value: initial }
 			const slot = slots[index]
 			const setState = (next) => {
-				slot.value = typeof next === "function" ? next(slot.value) : next
-				render()
+				const nextValue = typeof next === "function" ? next(slot.value) : next
+				if (Object.is(slot.value, nextValue)) return
+				slot.value = nextValue
+				scheduleRender()
 			}
 			return [slot.value, setState]
 		},
@@ -335,9 +355,9 @@ const createDynamicReactHarness = (documentRef, mountTarget) => {
 		currentTree = mountedComponent(mountedProps)
 		mountTarget.append(currentTree)
 		const previousByIndex = new Map(lastEffects.map((entry) => [entry.index, entry]))
-		const mountedIndexes = new Set()
+		const mountedIndexes = new Set(runEffects.map((entry) => entry.index))
+		lastEffects = runEffects
 		for (const entry of runEffects) {
-			mountedIndexes.add(entry.index)
 			const previous = previousByIndex.get(entry.index)
 			if (previous !== undefined && depsEqual(previous.deps, entry.deps)) {
 				entry.cleanup = previous.cleanup
@@ -349,7 +369,6 @@ const createDynamicReactHarness = (documentRef, mountTarget) => {
 		for (const [index, previous] of previousByIndex) {
 			if (mountedIndexes.has(index) === false) previous.cleanup?.()
 		}
-		lastEffects = runEffects
 	}
 
 	return {
@@ -357,7 +376,7 @@ const createDynamicReactHarness = (documentRef, mountTarget) => {
 		mount(component, props) {
 			mountedComponent = component
 			mountedProps = props
-			render()
+			scheduleRender()
 		},
 		unmount() {
 			for (const entry of lastEffects) entry.cleanup?.()
@@ -555,7 +574,13 @@ const mountProductionSuggestion = async ({ dom, parkedTimers, server, fetchCalls
 	exports.apply(ctx, {})
 	const suggestionFace = entry.inject("session-1").suggestion
 	harness.mount(component, { suggestion: suggestionFace })
-	return { harness, flushRetry: () => parkedTimers.shift()?.() }
+	return {
+		harness,
+		flushRetry: () => parkedTimers.shift()?.(),
+		switchSession: (nextSessionId) => {
+			harness.mount(component, { suggestion: entry.inject(nextSessionId).suggestion })
+		},
+	}
 }
 
 const settleAll = async () => {
@@ -598,7 +623,7 @@ test("a failed probe clears the suggestion; the forced refresh restores it witho
 	assert.notEqual(ghost(), null)
 	assert.equal(ghost().textContent, "run the tests")
 	assert.equal(fetchCalls.length, 2)
-	assert.ok(fetchCalls[0].includes("v=0"))
+	assert.equal(new URL(fetchCalls[0], "http://localhost").searchParams.has("v"), false)
 	assert.ok(fetchCalls[1].includes("v=1"))
 
 	// The hanging probe fails; the previously shown suggestion must be
@@ -1310,5 +1335,53 @@ test("Tab preserves normal navigation when session is ineligible and flashes emp
 	const normalTab = tabEvent(dom, dom.paragraph)
 	assert.equal(normalTab.defaultPrevented, false)
 	assert.equal(postCalls.length, 1)
+	harness.unmount()
+})
+
+test("switching from a v=1 suggestion session to a v=1 eligible session fetches without hanging and lets Tab trigger immediately", async () => {
+	const dom = createComposerDom({ current: null, placeholder: true, lang: "zh-CN" })
+	const parkedTimers = []
+	const fetchCalls = []
+	const postCalls = []
+	const states = new Map([
+		["session-1", { suggestion: { text: "from session A" }, v: 1, tracked: false, canGenerate: false, generating: false }],
+		["session-2", { suggestion: null, v: 1, tracked: false, canGenerate: true, generating: false }],
+	])
+	const server = {
+		respond(url, init) {
+			const parsed = new URL(url, "http://localhost")
+			const sessionId = parsed.searchParams.get("session")
+			if (init?.method === "POST") {
+				postCalls.push(sessionId)
+				return { ok: true, status: 202, json: async () => ({ status: "started" }) }
+			}
+			const state = states.get(sessionId)
+			const known = parsed.searchParams.get("v")
+			if (known !== null && Number(known) === state.v) {
+				// Simulate the host hanging when known version matches state.v.
+				return new Promise(() => {})
+			}
+			return { ok: true, status: 200, json: async () => state }
+		},
+	}
+	const { harness, switchSession } = await mountProductionSuggestion({ dom, parkedTimers, server, fetchCalls })
+	const ghost = () => dom.card.querySelector('[data-next-prompt-suggestion-ghost="true"]')
+	await settleAll()
+	assert.equal(ghost().textContent, "from session A")
+
+	// Switch to session-2 (also v=1, no suggestion, canGenerate=true).
+	switchSession("session-2")
+	await settleAll()
+	// Session A's suggestion must be cleared and session-2's initial GET must omit v= so it does not hang.
+	assert.equal(ghost(), null)
+	const session2Gets = fetchCalls.filter((url) => url.includes("session=session-2"))
+	assert.ok(session2Gets.length >= 1)
+	assert.equal(new URL(session2Gets[0], "http://localhost").searchParams.has("v"), false)
+
+	// Pressing Tab immediately triggers manual generation on session-2.
+	const tab = tabEvent(dom, dom.paragraph)
+	assert.equal(tab.defaultPrevented, true)
+	assert.deepEqual(postCalls, ["session-2"])
+	assert.equal(ghost().textContent, "正在生成建议…")
 	harness.unmount()
 })

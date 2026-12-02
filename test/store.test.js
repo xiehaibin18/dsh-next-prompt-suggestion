@@ -682,3 +682,40 @@ test("turn/start notifies when clearing manual eligibility even if suggestion wa
 	assert.equal(tracker.canManualGenerate(), false)
 	assert.deepEqual(versions, [1])
 })
+
+test("non-human (e.g. scheduled) completed turns skip automatic generation but remain eligible for explicit manual trigger", () => {
+	const tracker = new SuggestionTracker()
+	const versions = []
+	tracker.onChange = (version) => versions.push(version)
+	tracker.captureRequest(request("s-cron"))
+	tracker.onSessionEvent(turnStart(1))
+	tracker.onSessionEvent({
+		type: "user/message",
+		data: { id: "u-cron", role: "user", content: [textBlock("daily report")], source: { kind: "schedule" } },
+	})
+	tracker.onSessionEvent(assistantMessage(1, 1, [textBlock("all checks green")]))
+	const action = tracker.onSessionEvent(turnEnd(1))
+	assert.deepEqual(action, { type: "none", reason: "not_human_origin" })
+	assert.equal(tracker.canManualGenerate(), true)
+	assert.deepEqual(versions, [1])
+
+	const scheduledSession = {
+		id: "s-cron",
+		header: { version: 4, id: "s-cron", isSeeded: false },
+		snapshotEvents: () => [
+			turnStart(1),
+			{
+				type: "user/message",
+				data: { id: "u-cron", role: "user", content: [textBlock("daily report")], source: { kind: "schedule" } },
+			},
+			assistantMessage(1, 1, [textBlock("all checks green")]),
+			turnEnd(1),
+		],
+		requestHeader: () => ({ config: { provider: "deepseek-account", model: "deepseek-flash" } }),
+		deriveMessages: () => [
+			{ id: "u-cron", role: "user", content: [textBlock("daily report")], source: { kind: "schedule" } },
+			{ id: "a-1-1", role: "assistant", content: [textBlock("all checks green")], source: { kind: "model" } },
+		],
+	}
+	assert.equal(inspectSessionForReplay(scheduledSession, "s-cron").eligible, true)
+})
